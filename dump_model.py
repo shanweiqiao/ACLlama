@@ -21,7 +21,12 @@ from prettytable import PrettyTable
 from accelerate.utils import DistributedType
 from transformers import BitsAndBytesConfig
 # from ACLlama import ACLlamaForCausalLM
-from ACLlama_el import ACLlamaForCausalLM
+from ACLlama_el_blip import ACLlamaForCausalLM
+
+
+########
+import numpy as np
+########
 
 IGNORE_TOKEN_ID = LabelSmoother.ignore_index
 
@@ -52,6 +57,18 @@ class TrainingArguments(transformers.TrainingArguments):
         default=8192,
         metadata={
             "help": "Maximum sequence length. Sequences will be right padded (and possibly truncated)."
+        },
+    )
+    text_queue_size: int = field(
+        default=1024,
+        metadata={
+            "help": "queue size for neg text sample"
+        },
+    )
+    audio_queue_size: int = field(
+        default=1024,
+        metadata={
+            "help": "queue size for neg text sample"
         },
     )
     use_lora: bool = False
@@ -399,6 +416,13 @@ def train():
 
     print("quantization_config：", quantization_config)
 
+    ######
+    my_args = {}
+    my_args["text_queue_size"] = training_args.text_queue_size
+    my_args["audio_queue_size"] = training_args.audio_queue_size
+    config.update({"my_args": my_args})
+    ######
+
     model = ACLlamaForCausalLM.from_pretrained(
         model_args.text_model_name_or_path,
         config=config,
@@ -423,7 +447,27 @@ def train():
             torch.nn.init.zeros_(m.bias)
 
     model.get_model().asr_transformer_encoder.apply(init_weights)
-    
+    model.get_model().out_norm.apply(init_weights)
+    model.get_model().lbm.contrastive_linear.apply(init_weights)
+    model.get_model().lbm.contrastive_linear_norm.apply(init_weights)
+    model.get_model().lbm.in_qformer_proj.apply(init_weights)
+    model.get_model().lbm.out_qformer_proj.apply(init_weights)
+    model.get_model().lbm.qformer_audio_norm.apply(init_weights)
+    model.get_model().lbm.text_in_qformer_proj.apply(init_weights)
+    model.get_model().lbm.final_output_norm.apply(init_weights)
+    model.get_model().lbm.contrastive_audio_projector.apply(init_weights)
+    model.get_model().lbm.contrastive_text_projector.apply(init_weights)
+    model.get_model().lbm.contrastive_scalar = torch.nn.init.constant_(model.get_model().lbm.contrastive_scalar, 0.0)
+    # model.temperature.scalar = torch.nn.init.constant_(model.temperature.scalar, 7e-2)
+    # model.temperature = torch.nn.init.constant_(model.temperature, 2e-1)
+    model.temperature = torch.nn.init.constant_(model.temperature, np.log(1 / 0.07))
+    # model.temperature = torch.nn.init.constant_(model.temperature, 1.0)
+    model.audio_attn_pool.apply(init_weights)
+    # model.audio_attn_pool.cls = torch.nn.init.trunc_normal_(model.audio_attn_pool.cls, std=0.02)
+    model.audio_pooling_norm.apply(init_weights)
+    model.text_pooling_norm.apply(init_weights)
+
+        
     #update embeddings
     embeddings=model.get_input_embeddings()
     new_embeddings = torch.nn.Embedding(embeddings.num_embeddings+1, embeddings.embedding_dim, embeddings.padding_idx).to(CONFIG.device,dtype=torch.float16)

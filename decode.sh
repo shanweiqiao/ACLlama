@@ -13,14 +13,14 @@ export DISABLE_TORCH_COMPILE=1
 export NCCL_DEBUG=INFO
 export TORCH_DISTRIBUTED_DEBUG=DETAIL
 
-model_path="/data/s50042884/my_code/ACLlama_zhang/ACLlama_output/ACLlama_encoder_stage2_base_chatllm_stage1/"
+model_path="/data/s50042884/my_code/ACLlama_zhang/ACLlama_clean_A100/ACLlama_output/age_gender_sft_base_stage2/"
 # model_path="/data/s50042884/my_code/ACLlama_zhang/ACLlama_output/ACLlama_encoder_stage2_base_contrastive_asr_loss_from_stage1_chatllm/"
 export CUDA_VISIBLE_DEVICES=${device[@]}
 python llama3.1_peft_lora_predict.py \
     --eval_data "/data/s50042884/huggingface_model/libri_test.json" \
     --audio_tower "/data/s50042884/huggingface_model/whisper-large-v3" \
-    --base_model_path ${model_path}"checkpoint-6000" \
-    --peft_model_id ${model_path}"checkpoint-6000" \
+    --base_model_path ${model_path}"checkpoint-261" \
+    --peft_model_id ${model_path}"checkpoint-261" \
     --clean_out_path ${model_path}"test_clean.txt" \
     --other_out_path ${model_path}"test_other.txt" \
     --num_threads ${gpu_num}

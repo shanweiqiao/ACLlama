@@ -17,6 +17,18 @@ from transformers import (
 
 IGNORE_TOKEN_ID = LabelSmoother.ignore_index
 
+######
+from transformers.models.whisper.modeling_whisper import WhisperAttention
+from transformers.activations import ACT2FN
+import numpy as np
+from torch.nn.utils.rnn import pad_sequence
+from transformers.utils import ModelOutput
+from typing import Optional, Tuple
+from dataclasses import dataclass
+from sklearn.manifold import TSNE
+import matplotlib.pyplot as plt
+import os
+######
 
 class ACLlamaConfig(LlamaConfig):
     model_type = "ACLlama"
@@ -67,11 +79,68 @@ class LookBackModule(nn.Module):
         #x = self.ffn_layer_norm(x)
         return x
 
+class LookBackModule_Contrastive(nn.Module):
+    def __init__(self, cfg: LlamaConfig, rms_norm_eps=1e-03):
+        super().__init__()
+        
+        self.dropout = 0.1
+        
+        self.encoder_attn = nn.MultiheadAttention(
+            cfg.hidden_size,
+            cfg.num_attention_heads,
+            dropout=0.1,
+            batch_first=True
+        )
+        self.atten_layer_norm = nn.LayerNorm(cfg.hidden_size)
+
+        self.contrastive_head = nn.Sequential(nn.Linear(cfg.hidden_size , cfg.hidden_size*2),
+                                            ACT2FN["gelu"],
+                                            nn.Linear(cfg.hidden_size*2 , cfg.hidden_size))
+        self.contrastive_head_norm = nn.LayerNorm(cfg.hidden_size, eps=rms_norm_eps)
+        self.contrastive_scalar = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x, wav_feature, bf_shrink_padding_mask):
+
+        """
+        不使用contrastive loss 更新asr参数
+        """
+        residual = x
+        
+        x, _ = self.encoder_attn(
+            query=x,
+            key=wav_feature,
+            value=wav_feature,
+            key_padding_mask=bf_shrink_padding_mask,
+            #attn_mask=padding_mask,
+        )
+        
+        """
+        在lbm后增加两层transformer layer，提升表示能力，后续stage也带着
+        """
+        x = nn.functional.dropout(x, p=self.dropout, training=self.training)
+        x = residual + x
+        
+        residual_contrastive = x.clone()
+        contrastive_feature = self.contrastive_head_norm(x.clone())
+        contrastive_feature = self.contrastive_head(contrastive_feature)
+        # x_contrastive = nn.functional.dropout(x_contrastive, p=self.dropout, training=self.training)
+        contrastive_feature = contrastive_feature + residual_contrastive
+        
+        x = self.atten_layer_norm(x)
+        x = x + self.contrastive_scalar * contrastive_feature
+        
+        return x, contrastive_feature
+
+
 class ACLlamaModel(LlamaModel):
     config_class = ACLlamaConfig
 
     def __init__(self, config: LlamaConfig):
         super(ACLlamaModel, self).__init__(config)
+        
+        ########
+        self.eps_value = config.rms_norm_eps
+        ########
 
         if hasattr(config, "audio_tower"):
             self.audio_tower = [load_whisper(config.audio_tower)]
@@ -90,7 +159,9 @@ class ACLlamaModel(LlamaModel):
                 dropout=0.1,
                 norm_first=True
             )
-            self.lbm =  LookBackModule(config)
+            # self.lbm =  LookBackModule(config)
+            self.lbm = LookBackModule_Contrastive(config, rms_norm_eps=self.eps_value)
+
             self.out_norm = nn.LayerNorm(config.hidden_size)
             self.audio_feature_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
             self.asr_transformer_encoder = nn.TransformerEncoder(asr_encoder_layer, num_layers=1)
@@ -163,10 +234,15 @@ class ACLlamaModel(LlamaModel):
             num_patches = audio_config.audio_patch_size
             l_index=0
             shrink_features = []
+            contrastive_features = []
             for v, audio_feature, mask in zip(lengths, audio_features, ~shrink_mask):
                 shrink_feature = shrink_2d[l_index:l_index+v]
-                shrink_feature = self.lbm(shrink_feature, audio_feature, bf_shrink_padding_mask=mask)
+                # shrink_feature = self.lbm(shrink_feature, audio_feature, bf_shrink_padding_mask=mask)
                 #shrink_feature = self.lbm(shrink_feature, audio_feature, bf_shrink_padding_mask=None)
+                
+                shrink_feature, contrastive_feature = self.lbm(shrink_feature, audio_feature, bf_shrink_padding_mask=mask)
+                contrastive_features.append(contrastive_feature)
+                
                 shrink_features.append(shrink_feature)
                 l_index += v
             if self.training: 
@@ -225,13 +301,31 @@ class ACLlamaModel(LlamaModel):
             output_attentions=output_attentions, output_hidden_states=output_hidden_states,
             return_dict=return_dict
         )
+        
+        # return_state = {}
         if self.training:
             return_state["audio_features"] = predict_logits
             return_state["label_shift"] = label_shift
             return_state["label_extend"] = label_extend
+            return_state["shrink_lengths"] = lengths
+            return_state["contrastive_features"] = contrastive_features
         # return_state = {"audio_features": predict_logits}
+        
+        #########
+        # return_state = {"audio_features": predict_logits}
+        # return_state_update = {"inputs_embeds_all": inputs_embeds_all, "shrink_lengths": lengths, "contrastive_features": contrastive_features}
+        # return_state.update(return_state_update)    
+        #########
+        
         return return_state 
 
+class TrainableScalar(nn.Module):
+    def __init__(self, init_value: float):
+        super().__init__()
+        self.scalar = nn.Parameter(torch.log(torch.tensor([init_value])))  # 👈 注意这里是 [init_value]，不是 init_value
+
+    def forward(self):
+        return self.scalar[0]  # 返回标量值
 
 class ACLlamaForCausalLM(LlamaForCausalLM):
     config_class = ACLlamaConfig
@@ -242,11 +336,55 @@ class ACLlamaForCausalLM(LlamaForCausalLM):
 
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
+        ########
+        my_args = config.my_args
+        self.queue_size = my_args["queue_size"]
+        
+        # create the queue
+        self.register_buffer("text_queue", torch.randn(config.hidden_size, self.queue_size))
+        self.text_queue = nn.functional.normalize(self.text_queue, dim=0)
+        self.register_buffer("queue_ptr", torch.zeros(1, dtype=torch.long))
+        
+        self.similarity_function = nn.CosineSimilarity(dim=-1)
+        self.temperature = TrainableScalar(1.0 / 1e-1)
+        self.eps_value = config.rms_norm_eps
+        ########
+
         # Initialize weights and apply final processing
         self.post_init()
 
     def get_model(self):
         return self.model
+
+    @torch.no_grad()
+    def _dequeue_and_enqueue(self, keys) -> None:
+        # gather keys before updating queue
+        keys = self.concat_all_gather(keys)
+
+        batch_size = keys.shape[0]
+        ptr = int(self.queue_ptr)
+        
+        assert self.queue_size % batch_size == 0  # for simplicity
+
+        # replace the keys at ptr (dequeue and enqueue)
+        self.text_queue[:, ptr : ptr + batch_size] = keys.T
+        ptr = (ptr + batch_size) % self.queue_size  # move pointer
+
+        self.queue_ptr[0] = ptr
+
+    @torch.no_grad()
+    def concat_all_gather(self, tensor):
+        """
+        Performs all_gather operation on the provided tensors.
+        *** Warning ***: torch.distributed.all_gather has no gradient.
+        """
+        tensors_gather = [
+            torch.ones_like(tensor) for _ in range(torch.distributed.get_world_size())
+        ]
+        torch.distributed.all_gather(tensors_gather, tensor, async_op=False)
+
+        output = torch.cat(tensors_gather, dim=0)
+        return output
 
     def forward(
         self,
@@ -271,7 +409,7 @@ class ACLlamaForCausalLM(LlamaForCausalLM):
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
-        
+
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -281,40 +419,46 @@ class ACLlamaForCausalLM(LlamaForCausalLM):
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
-            audios=audios
+            audios=audios,
         )
+        
+        #######
+        contrastive_features = getattr(outputs, "contrastive_features", None)
+        shrink_lengths = getattr(outputs, "shrink_lengths", None)
+        #######
         
         hidden_states = outputs[0]
         logits = self.lm_head(hidden_states)
 
         loss = None
         if labels is not None:
-            if asr_targets is not None:
-                mask_asr_targets = (asr_targets != IGNORE_TOKEN_ID)
-                target_lengths = mask_asr_targets.sum(1)
-                input_lengths = torch.full(size=(outputs["audio_features"].shape[0],), fill_value=outputs["audio_features"].shape[1], dtype=torch.long)
-                asr_logits = outputs["audio_features"]
+            # if asr_targets is not None:
+            #     mask_asr_targets = (asr_targets != IGNORE_TOKEN_ID)
+            #     target_lengths = mask_asr_targets.sum(1)
+            #     input_lengths = torch.full(size=(outputs["audio_features"].shape[0],), fill_value=outputs["audio_features"].shape[1], dtype=torch.long)
+            #     asr_logits = outputs["audio_features"]
 
-                loss_ctc = CTCLoss()
+            #     loss_ctc = CTCLoss()
 
-                log_probs = F.log_softmax(asr_logits, dim=-1).transpose(0, 1)
-                #print(asr_targets.shape)
-                #print(input_lengths, target_lengths)
+            #     log_probs = F.log_softmax(asr_logits, dim=-1).transpose(0, 1)
+            #     #print(asr_targets.shape)
+            #     #print(input_lengths, target_lengths)
 
-                with torch.backends.cudnn.flags(enabled=False):
-                    loss_asr = F.ctc_loss(
-                        log_probs,
-                        asr_targets,
-                        input_lengths,
-                        target_lengths,
-                        blank=self.model.audio_tower[0].config.audio_patch_token,
-                        reduction='mean',
-                        zero_infinity=True,
-                    )
-            else:
-                loss_asr=0
-                
+            #     with torch.backends.cudnn.flags(enabled=False):
+            #         loss_asr = F.ctc_loss(
+            #             log_probs,
+            #             asr_targets,
+            #             input_lengths,
+            #             target_lengths,
+            #             blank=self.model.audio_tower[0].config.audio_patch_token,
+            #             reduction='mean',
+            #             zero_infinity=True,
+            #         )
+            # else:
+            #     loss_asr=0
             # loss = loss_asr
+                
+                
                 
             # Shift so that tokens < n predict n
             shift_logits = logits[..., :-1, :].contiguous()
@@ -349,7 +493,79 @@ class ACLlamaForCausalLM(LlamaForCausalLM):
             # Enable model/pipeline parallelism
             shift_labels = shift_labels.to(shift_logits.device)
             loss = loss_fct(shift_logits, shift_labels)
-            loss = loss + 0.3 * loss_asr 
+            
+            
+            
+            # """
+            # contrastive loss based on other open-source code
+            # """
+            # contrastive_features = pad_sequence(contrastive_features, batch_first=True, padding_value=0)
+            # masked_sum2 = contrastive_features.sum(dim=1)  # [B, D]
+            # shrink_lengths = shrink_lengths.unsqueeze(-1).to(contrastive_features.dtype)
+            # masked_mean2 = masked_sum2 / (shrink_lengths + 1e-8)  # [B, D]
+            # mean2 = F.normalize(masked_mean2, dim=-1, eps=self.eps_value)
+
+            # age_text_masks = age_text_masks.unsqueeze(-1)
+            # # masked mean pooling
+            # masked_sum1 = (inputs_embeds_all * age_text_masks).sum(dim=1)  # [2B, D]
+            # masked_mean1 = masked_sum1 / (age_text_masks.sum(dim=1) + 1e-8)  # [2B, D]
+            # masked_mean1 = F.normalize(masked_mean1, dim=-1, eps=self.eps_value)
+            # # masked_mean1 = self.text_layer_norm(masked_mean1)
+
+            # with torch.no_grad():
+            #     # 仅使用前 B 个 masked_mean1（对应正样本）入队
+            #     self._dequeue_and_enqueue(masked_mean1[:mean2.size(0)].detach())
+            # # 拼接 queue，构造 [B, D] (正样本) + [Q, D] (负样本)
+            # masked_mean1 = torch.cat([masked_mean1, self.text_queue.clone().detach().T], dim=0)  # [B+Q, D]
+
+            # def compute_contrastive_loss(logits: torch.Tensor) -> torch.Tensor:
+            #     labels = torch.arange(logits.size(0), device=logits.device)
+            #     return nn.functional.cross_entropy(logits, labels)
+
+            # def weighted_loss(logits, sentence_sim, k=0.01):
+            #     batch_size = logits.size(0)
+            #     mask = 1 - torch.eye(batch_size).to(device=logits.device)
+
+            #     sentence_sim = (sentence_sim * mask).mean(-1)
+
+            #     normed_sim = sentence_sim / sentence_sim.sum()
+            #     weight = torch.exp(normed_sim / k)
+
+            #     labels = torch.arange(logits.size(0), device=logits.device)
+            #     loss = weight * nn.functional.cross_entropy(logits, labels, reduction="none")
+            #     loss = loss.sum() / weight.sum()
+
+            #     return loss
+
+            # def clip_loss(similarity: torch.Tensor, sentence_sim=None, type_loss="clip") -> torch.Tensor:
+            #     if sentence_sim is not None and type_loss == "weighted_clip":
+            #         text_loss = weighted_loss(similarity, sentence_sim)
+            #         audio_loss = weighted_loss(similarity.T, sentence_sim)
+            #     else:
+            #         if similarity.size(0) == similarity.size(1):
+            #             text_loss = compute_contrastive_loss(similarity)
+            #             audio_loss = compute_contrastive_loss(similarity.T)
+            #         else:
+            #             text_loss = compute_contrastive_loss(similarity[:similarity.size(1), :])
+            #             audio_loss = compute_contrastive_loss(similarity.T)
+            #     return (text_loss + audio_loss) / 2.0
+            
+            # sentence_sim = None
+            # # logits: audio anchor → text pos+neg
+            # contrastive_logits = torch.exp(self.temperature()) * mean2 @ masked_mean1.t()
+            # contrastive_logits_mean = contrastive_logits.diag().mean().item()
+            
+            # logits_per_text = contrastive_logits.t()
+            # contrastive_loss = clip_loss(
+            #     logits_per_text, sentence_sim, type_loss="clip"
+            # )
+            
+            # # 更新队列（仅存储当前 batch 的正样本）
+            # self._dequeue_and_enqueue(masked_mean1[:mean2.size(0), :])
+            
+            # loss = loss + 0.3 * contrastive_loss
+            loss = loss
+            # loss = loss + 0.3 * loss_asr  + 0.3 * contrastive_loss
 
         # return CausalLMOutputWithPast(
         #    loss=loss,

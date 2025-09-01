@@ -9,12 +9,10 @@ import os
 from typing import Dict, Optional, List
 import torch
 from torch.utils.data import Dataset
-from deepspeed import zero
-from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
 import transformers
 from transformers import TrainerCallback, TrainingArguments, TrainerState, TrainerControl
 import librosa
-from transformers import Trainer, GPTQConfig, deepspeed
+from transformers import Trainer, GPTQConfig
 from transformers import WhisperProcessor
 from transformers.trainer_pt_utils import LabelSmoother
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
@@ -23,16 +21,23 @@ from accelerate.utils import DistributedType
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
 from transformers import BitsAndBytesConfig
 #from ACLlama_align import ACLlamaForCausalLM
-from ACLlama_el import ACLlamaForCausalLM
+from ACLlama_el_blip import ACLlamaForCausalLM
 import string
 from tqdm import tqdm
 import orjson
-from torch import multiprocessing
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 IGNORE_TOKEN_ID = LabelSmoother.ignore_index
 
 MAX_ASR_LENGTH = 200
+
+########
+import random
+from datasets import load_from_disk, load_dataset
+from collections import Counter
+from typing import Any
+from transformers import BertTokenizer
+########
 
 @dataclass
 class ModelArguments:
@@ -62,6 +67,24 @@ class TrainingArguments(transformers.TrainingArguments):
             "help": "Maximum sequence length. Sequences will be right padded (and possibly truncated)."
         },
     )
+    asr_prompt_file: str = field(
+        default=None,
+        metadata={
+            "help": "prompt file for asr tasks."
+        },
+    )
+    text_queue_size: int = field(
+        default=1024,
+        metadata={
+            "help": "queue size for neg text sample"
+        },
+    )
+    audio_queue_size: int = field(
+        default=1024,
+        metadata={
+            "help": "queue size for neg text sample"
+        },
+    )
     use_lora: bool = False
     dataloader_num_workers: int = 4
 
@@ -84,13 +107,18 @@ class LoraArguments:
 
 
 def maybe_zero_3(param):
-    if hasattr(param, "ds_id"):
-        assert param.ds_status == ZeroParamStatus.NOT_AVAILABLE
-        with zero.GatheredParameters([param]):
-            param = param.data.detach().cpu().clone()
-    else:
-        param = param.detach().cpu().clone()
-    return param
+    try:
+        from deepspeed import zero
+        from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+        if hasattr(param, "ds_id"):
+            assert param.ds_status == ZeroParamStatus.NOT_AVAILABLE
+            with zero.GatheredParameters([param]):
+                return param.data.detach().cpu().clone()
+    except Exception:
+        # DeepSpeed 不在用 / 或未初始化，退化到普通取参
+        pass
+    return param.detach().cpu().clone()
+
 
 
 # Borrowed from peft.utils.get_peft_model_state_dict
@@ -127,28 +155,34 @@ def rank0_print(*args):
         print(*args)
 
 
-def safe_save_model_for_hf_trainer(trainer: transformers.Trainer, output_dir: str, bias="none"):
-    """Collects the state dict and dump to disk."""
-    # check if zero3 mode enabled
-    if deepspeed.is_deepspeed_zero3_enabled():
+def safe_save_model_for_hf_trainer(trainer, output_dir: str, bias="none"):
+    # 懒加载，避免 worker 导入时触发 DS
+    try:
+        from transformers.integrations import deepspeed as hf_ds
+        zero3 = hf_ds.is_deepspeed_zero3_enabled()
+    except Exception:
+        zero3 = False
+
+    if zero3:
         state_dict = trainer.model_wrapped._zero3_consolidated_16bit_state_dict()
     else:
         if trainer.args.use_lora:
-            state_dict = get_peft_state_maybe_zero_3(
-                trainer.model.named_parameters(), bias
-            )
+            state_dict = get_peft_state_maybe_zero_3(trainer.model.named_parameters(), bias)
         else:
             state_dict = trainer.model.state_dict()
     if trainer.args.should_save and trainer.args.local_rank == 0:
         trainer._save(output_dir, state_dict=state_dict)
 
 
+
 def preprocess(
         sources,
         tokenizer: transformers.PreTrainedTokenizer,
         max_len: int,
-        system_message: str = "You are a helpful language and speech assistant. You are able to understand the speech content that the user provides, and assist the user with a variety of tasks using natural language."
-
+        system_message: str = "You are a helpful language and speech assistant. You are able to understand the speech content that the user provides, and assist the user with a variety of tasks using natural language.",
+        data_tag: str = "librispeech",
+        prompt_pair_dict: dict = None,
+        attr_cfg: dict | None = None,   # <=== 新增
 ) -> Dict:
 
     # im_start = tokenizer.im_start_id
@@ -167,63 +201,20 @@ def preprocess(
     _system = tokenizer('system').input_ids
     _user = tokenizer('user').input_ids
     _assistant = tokenizer('assistant').input_ids
-
-
-    def convert_to_id(source):
-        input_id,target = [], []
-        system = [begin_of_text_id] + [start_header_id] + _system + [end_header_id] + nl_tokens + tokenizer(system_message).input_ids + [eot_id]
-        input_id += system
-        #input_id += audio_placeholder_ids
-        target += [IGNORE_TOKEN_ID] * len(input_id)
-        prefix_index = 0
-        prefix_index += len(input_id)
-        assert len(input_id) == len(target)
-        for j, item in enumerate(source):
-            role = item["from"]
-            value = item["value"]
-            if role == 'user':
-                #_input_id = [start_header_id] + _user + [end_header_id] + nl_tokens + tokenizer(value).input_ids + [eot_id]
-                _input_id = [start_header_id] + _user + [end_header_id] + audio_placeholder_ids + tokenizer(value).input_ids + [eot_id]
-                _target = [IGNORE_TOKEN_ID] * len(_input_id)
-                audio_path = item["audio"] if "audio" in item.keys() else None
-                prefix_index+=(len(_input_id))
-            elif role == 'assistant':
-                _input_id = [start_header_id] + _assistant + [end_header_id] + nl_tokens + tokenizer(value).input_ids + [eot_id]
-                _target = [IGNORE_TOKEN_ID] + [IGNORE_TOKEN_ID] * len(_assistant) + \
-                          [IGNORE_TOKEN_ID] + [IGNORE_TOKEN_ID] * len(nl_tokens) + tokenizer(value).input_ids + [eot_id]
-                prefix_index+=(len([start_header_id] + _assistant + [end_header_id] + nl_tokens))
-                #  TODO change the process code of ASR data
-                asr_value = item["transcription"]  #value.split(":")[-1].replace(".","")
-                asr_id = tokenizer(asr_value).input_ids[1:]
-                #asr_targets.append(asr_id+[IGNORE_TOKEN_ID] * (MAX_ASR_LENGTH - len(asr_id)))
-                asr_target=asr_id+[IGNORE_TOKEN_ID] * (MAX_ASR_LENGTH - len(asr_id))
-            else:
-                raise NotImplementedError
-            input_id += _input_id
-            target += _target
-        assert len(input_id) == len(target)
-        input_id += [tokenizer.pad_token_id] * (max_len - len(input_id))
-        target += [IGNORE_TOKEN_ID] * (max_len - len(target))
-        #input_ids.append(input_id[:max_len])
-        #targets.append(target[:max_len])
-        #audio_paths.append(audio_path)
-        #return input_ids,targets,audio_paths,asr_targets
-        return input_id,target,audio_path,asr_target
+    
+    librispeech_sample_rate = CONFIG.sampling_rate
 
     # Apply prompt templates
     input_ids, audio_paths, targets = [], [], []
     asr_targets = []
-    #with ThreadPoolExecutor(max_workers=2) as executor:
-    #    future_to_item = {executor.submit(convert_to_id, source): source for source in tqdm(sources)}
-    #    for future in tqdm(as_completed(future_to_item)):
-    #        #results.append(future.result())
-    #        input_id,target,audio_path,asr_target=future.result()
-    #        input_ids.append(input_id[:max_len])
-    #        targets.append(target[:max_len])
-    #        audio_paths.append(audio_path)
-    #        asr_targets.append(asr_target)
-    #print("Finish process data, total:",len(input_ids))
-    #for source in tqdm(sources):
+    age_texts = []
+    age_text_masks = []
+    age_texts_bert = []
+    age_text_masks_bert = []
+    sample_rates = []
+    
+    # 新增：属性向量容器（每个样本一条，长度=属性数）
+    attr_vecs = []
     for source in sources:
         input_id,target = [], []
         system = [begin_of_text_id] + [start_header_id] + _system + [end_header_id] + nl_tokens + tokenizer(system_message).input_ids + [eot_id]
@@ -233,39 +224,178 @@ def preprocess(
         prefix_index = 0
         prefix_index += len(input_id)
         assert len(input_id) == len(target)
-        for j, item in enumerate(source):
-            role = item["from"]
-            value = item["value"]
-            if role == 'user':
-                #_input_id = [start_header_id] + _user + [end_header_id] + nl_tokens + tokenizer(value).input_ids + [eot_id]
-                _input_id = [start_header_id] + _user + [end_header_id] + audio_placeholder_ids + tokenizer(value).input_ids + [eot_id]
-                _target = [IGNORE_TOKEN_ID] * len(_input_id)
-                audio_path = item["audio"] if "audio" in item.keys() else None
-                prefix_index+=(len(_input_id))
-            elif role == 'assistant':
-                _input_id = [start_header_id] + _assistant + [end_header_id] + nl_tokens + tokenizer(value).input_ids + [eot_id]
-                _target = [IGNORE_TOKEN_ID] + [IGNORE_TOKEN_ID] * len(_assistant) + \
-                          [IGNORE_TOKEN_ID] + [IGNORE_TOKEN_ID] * len(nl_tokens) + tokenizer(value).input_ids + [eot_id]
-                prefix_index+=(len([start_header_id] + _assistant + [end_header_id] + nl_tokens))
-                #  TODO change the process code of ASR data
-                asr_value = item["transcription"] if "transcription" in item.keys() else None
-                if asr_value:
-                    asr_id = tokenizer(asr_value).input_ids[1:]
-                    asr_targets.append(asr_id+[IGNORE_TOKEN_ID] * (MAX_ASR_LENGTH - len(asr_id)))
-            else:
-                raise NotImplementedError
+        if data_tag == "librispeech":
+            for j, item in enumerate(source):
+                role = item["from"]
+                value = item["value"]
+                if role == 'user':
+                    #_input_id = [start_header_id] + _user + [end_header_id] + nl_tokens + tokenizer(value).input_ids + [eot_id]
+                    _input_id = [start_header_id] + _user + [end_header_id] + audio_placeholder_ids + tokenizer(value).input_ids + [eot_id]
+                    _target = [IGNORE_TOKEN_ID] * len(_input_id)
+                    audio_path = item["audio"] if "audio" in item.keys() else None
+                    prefix_index+=(len(_input_id))
+                elif role == 'assistant':
+                    _input_id = [start_header_id] + _assistant + [end_header_id] + nl_tokens + tokenizer(value).input_ids + [eot_id]
+                    _target = [IGNORE_TOKEN_ID] + [IGNORE_TOKEN_ID] * len(_assistant) + \
+                            [IGNORE_TOKEN_ID] + [IGNORE_TOKEN_ID] * len(nl_tokens) + tokenizer(value).input_ids + [eot_id]
+                    prefix_index+=(len([start_header_id] + _assistant + [end_header_id] + nl_tokens))
+                    #  TODO change the process code of ASR data
+                    asr_value = item["transcription"] if "transcription" in item.keys() else None
+                    if asr_value:
+                        asr_id = tokenizer(asr_value).input_ids[1:]
+                        asr_targets.append(asr_id+[IGNORE_TOKEN_ID] * (MAX_ASR_LENGTH - len(asr_id)))
+                    sample_rates.append(librispeech_sample_rate)
+                else:
+                    raise NotImplementedError
+                input_id += _input_id
+                target += _target
+            
+        # elif data_tag == "TalkingFace":
+        #     demonstration_id = random.randint(0, 2)
+        #     demonstration = [
+        #     {
+        #     "question": "What is the speaker's race, age, and gender?",
+        #     "answer": "White, 31–45, Female"
+        #     },
+        #     {
+        #     "question": "What is the speaker's race, age group, and gender?",
+        #     "answer": "Race: White. Age: 31–45. Gender: Female."
+        #     },
+        #     {
+        #     "question": "Tell me about the speaker's demographic information.",
+        #     "answer": "She is a White female between 31 and 45 years old."
+        #     }
+        #     ]
+            
+        #     value = demonstration[demonstration_id]["question"]
+        #     audio_path = source["audio"]["array"]
+            
+        #     _input_id = [start_header_id] + _user + [end_header_id] + audio_placeholder_ids + tokenizer(value).input_ids + [eot_id]
+        #     _target = [IGNORE_TOKEN_ID] * len(_input_id)
+        #     prefix_index+=(len(_input_id))
+            
+        #     input_id += _input_id
+        #     target += _target
+            
+        #     asr_value = source["speech_caption"]
+        #     value = demonstration[demonstration_id]["answer"] + asr_value
+        #     fusion_audio_sample_rate = source["audio"]["sampling_rate"]
+
+        #     _input_id = [start_header_id] + _assistant + [end_header_id] + nl_tokens + tokenizer(value).input_ids + [eot_id]
+        #     _target = [IGNORE_TOKEN_ID] + [IGNORE_TOKEN_ID] * len(_assistant) + \
+        #             [IGNORE_TOKEN_ID] + [IGNORE_TOKEN_ID] * len(nl_tokens) + tokenizer(value).input_ids + [eot_id]
+        #     prefix_index+=(len([start_header_id] + _assistant + [end_header_id] + nl_tokens))
+        #     #  TODO change the process code of ASR data
+        #     if asr_value:
+        #         asr_id = tokenizer(asr_value).input_ids[1:]
+        #         asr_targets.append(asr_id+[IGNORE_TOKEN_ID] * (MAX_ASR_LENGTH - len(asr_id)))
+            
+        #     sample_rates.append(fusion_audio_sample_rate)
+            
+        #     input_id += _input_id
+        #     target += _target
+            
+        elif data_tag == "TalkingFace_only":
+            # # demonstration_id = random.randint(0, 2)
+            # demonstration_id = 0 # 这里可以作为之后的方法，多样化的prompt提升对比学习与llm对齐
+            # demonstration = [
+            # {
+            # "question": "What is the speaker's race, gender, and age?",
+            # "answer": "{}, {}, {}"
+            # },
+            # {
+            # "question": "What is the speaker's race, gender, and age group?",
+            # "answer": "Race: {}. Gender: {}. Age: {}."
+            # },
+            # {
+            # "question": "Tell me about the speaker's demographic information.",
+            # "answer": "This person is a {} {} between {} years old."
+            # }
+            # ]
+
+            # 用法
+            with open("/data/s50042884/my_code/audio_pretrain/data/nl_attribute_templates_named_500.txt", "r", encoding="utf-8") as f:
+                demonstration = f.readlines()
+            demonstration_id = random.randint(0, len(demonstration) - 1)
+            tokenizer_bert = BertTokenizer.from_pretrained('/data/s50042884/huggingface_model/bert-base-uncased')
+            
+            value = prompt_pair_dict["question"]
+            audio_path = source["audio"]["array"]
+            
+            _input_id = [start_header_id] + _user + [end_header_id] + audio_placeholder_ids + tokenizer(value).input_ids + [eot_id]
+            _target = [IGNORE_TOKEN_ID] * len(_input_id)
+            prefix_index+=(len(_input_id))
+            
             input_id += _input_id
             target += _target
+            
+            asr_value = source["speech_caption"]
+            value = prompt_pair_dict["answer"] + asr_value
+            fusion_audio_sample_rate = source["audio"]["sampling_rate"]
+            # age_answer = demonstration[demonstration_id]["answer"].format(race=source["race"], gender=source["gender"], age=source["age"])
+            age_answer = demonstration[demonstration_id].format(race=source["race"], gender=source["gender"], age=source["age"])
+            
+            _input_id = [start_header_id] + _assistant + [end_header_id] + nl_tokens + tokenizer(value).input_ids + [eot_id]
+            _target = [IGNORE_TOKEN_ID] + [IGNORE_TOKEN_ID] * len(_assistant) + \
+                    [IGNORE_TOKEN_ID] + [IGNORE_TOKEN_ID] * len(nl_tokens) + tokenizer(value).input_ids + [eot_id]
+            prefix_index+=(len([start_header_id] + _assistant + [end_header_id] + nl_tokens))
+            #  TODO change the process code of ASR data
+            if asr_value:
+                asr_id = tokenizer(asr_value).input_ids[1:]
+                asr_targets.append(asr_id+[IGNORE_TOKEN_ID] * (MAX_ASR_LENGTH - len(asr_id)))
+                
+            age_id = tokenizer(age_answer).input_ids
+            age_text_mask = [1] * len(age_id)
+            age_id_bert = tokenizer_bert(age_answer).input_ids
+            age_text_mask_bert = [1] * len(age_id_bert)
+
+            sample_rates.append(fusion_audio_sample_rate)
+            
+            input_id += _input_id
+            target += _target
+            
+            # === 属性向量：固定顺序 [gender_idx, age_idx, race_idx] ===
+            if attr_cfg is not None:
+                vec = []
+                for a in attr_cfg["order"]:
+                    raw = source.get(a, "Unknown")
+                    key = "Unknown" if (raw is None or str(raw).strip()=="") else str(raw).strip()
+                    idx = attr_cfg["value2idx"][a].get(key, attr_cfg["value2idx"][a]["Unknown"])
+                    vec.append(idx)
+                attr_vecs.append(vec)
+        
+        
         assert len(input_id) == len(target)
         input_id += [tokenizer.pad_token_id] * (max_len - len(input_id))
         target += [IGNORE_TOKEN_ID] * (max_len - len(target))
         input_ids.append(input_id[:max_len])
         targets.append(target[:max_len])
         audio_paths.append(audio_path)
+        
+        age_text = age_id + [tokenizer.pad_token_id] * (max_len - len(age_id))
+        age_texts.append(age_text[:max_len])
+        age_text_mask += [0] * (len(age_text[:max_len]) - len(age_id))
+        age_text_masks.append(age_text_mask)
+        
+        age_text_bert = age_id_bert + [tokenizer_bert.pad_token_id] * (max_len - len(age_id_bert))
+        age_texts_bert.append(age_text_bert[:max_len])
+        age_text_mask_bert += [0] * (len(age_text_bert[:max_len]) - len(age_id_bert))
+        age_text_masks_bert.append(age_text_mask_bert)
+
+
     input_ids = torch.tensor(input_ids, dtype=torch.int)
     targets = torch.tensor(targets, dtype=torch.int)
+    age_texts = torch.tensor(age_texts, dtype=torch.int) if len(age_texts) != 0 else None
+    age_text_masks = torch.tensor(age_text_masks, dtype=torch.int) if len(age_text_masks) != 0 else None
+    age_texts_bert = torch.tensor(age_texts_bert, dtype=torch.int) if len(age_texts_bert) != 0 else None
+    age_text_masks_bert = torch.tensor(age_text_masks_bert, dtype=torch.int) if len(age_text_masks_bert) != 0 else None
+    
     if len(asr_targets) > 0:
         asr_targets = torch.tensor(asr_targets, dtype=torch.int)
+        
+    # 新增：属性向量
+    attr_vecs = torch.tensor(attr_vecs, dtype=torch.long) if len(attr_vecs)!=0 else None
+        
     #print("Finish process data, total:",len(input_ids))
     return dict(
         input_ids=input_ids,
@@ -273,6 +403,13 @@ def preprocess(
         audio_paths=audio_paths,
         asr_targets=asr_targets,
         attention_mask=input_ids.ne(tokenizer.pad_token_id),
+        sample_rates=sample_rates,
+        age_texts=age_texts,
+        age_text_masks=age_text_masks,
+        age_texts_bert=age_texts_bert,
+        age_text_masks_bert=age_text_masks_bert,
+        # 新增返回
+        attr_vecs=attr_vecs,   # shape: [N, num_attrs]，示例=[0,2,1]
     )
 
 
@@ -285,7 +422,7 @@ class SupervisedDataset(Dataset):
         rank0_print("Formatting inputs...")
         sources = [example["conversations"] for example in raw_data]
         data_dict = preprocess(sources, tokenizer, max_len)
-        self.audio_processor = WhisperProcessor.from_pretrained(audio_processor_path, torch_dtype=torch.float16)
+        self.audio_processor = WhisperProcessor.from_pretrained(audio_processor_path, torch_dtype=torch.bfloat16)
         self.mask_id = tokenizer.pad_token_id
 
         self.input_ids = data_dict["input_ids"]
@@ -301,7 +438,7 @@ class SupervisedDataset(Dataset):
     def __getitem__(self, i) -> Dict[str, torch.Tensor]:
         audio, _ = librosa.load(self.audio_paths[i], sr=CONFIG.sampling_rate)
         audio_feat = self.audio_processor(audio, sampling_rate=CONFIG.sampling_rate, return_tensors="pt").input_features
-        audio_feat = audio_feat.squeeze(0).to(CONFIG.device, dtype=torch.float16)
+        audio_feat = audio_feat.squeeze(0).to(CONFIG.device, dtype=torch.bfloat16)
         tmp_input_ids = torch.tensor(self.input_ids[i],dtype=torch.int)
         return dict(
             input_ids=self.input_ids[i],
@@ -315,7 +452,7 @@ class SupervisedDataset(Dataset):
 class LazySupervisedDataset(Dataset):
     """Dataset for supervised fine-tuning."""
 
-    def __init__(self, raw_data, tokenizer: transformers.PreTrainedTokenizer, max_len: int, audio_processor_path=None):
+    def __init__(self, raw_data, tokenizer: transformers.PreTrainedTokenizer, max_len: int, audio_processor_path=None, asr_prompt_file=None):
         super(LazySupervisedDataset, self).__init__()
         self.tokenizer = tokenizer
         self.max_len = max_len
@@ -324,18 +461,146 @@ class LazySupervisedDataset(Dataset):
         self.tokenizer = tokenizer
         self.raw_data = raw_data
         self.cached_data_dict = {}
-        self.audio_processor = WhisperProcessor.from_pretrained(audio_processor_path, torch_dtype=torch.float16)
+        self.audio_processor = WhisperProcessor.from_pretrained(audio_processor_path, torch_dtype=torch.bfloat16)
+
+        # 读取 JSON 文件
+        with open(asr_prompt_file, "r", encoding="utf-8") as f:
+            self.asr_prompt_file = json.load(f)
+        random.shuffle(self.asr_prompt_file)
+        
+        # self.age_data = load_dataset("/data/s50042884/huggingface_model/TalkingFaceDataset")["train"]
+        # self.age_data = load_from_disk("/data/s50042884/huggingface_model/TalkingFaceDataset-filter")["train"]
+        # self.age_data = load_from_disk("/data/s50042884/huggingface_model/TalkingFaceDataset-filter")
+        self.age_data = load_from_disk("/data/s50042884/huggingface_model/TalkingFaceDataset-filter-500")
+
+        print(f"self.age_data.num_rows is : {self.age_data.num_rows}")
+
+        """
+        统计talkingface中的全部属性
+        """
+        def _norm_scalar(x: Any):
+            """把各种类型规整成可比较/可打印的字符串；None 或空串会被过滤。"""
+            if x is None:
+                return None
+            if isinstance(x, (list, dict)):
+                return str(x)
+            s = str(x).strip()
+            return s if s != "" else None
+
+        def _summarize_column(ds, col_name: str):
+            """
+            返回 (sorted_unique_values, Counter)。
+            兼容 Dataset 和 DatasetDict；若列不存在，返回 ([], Counter())。
+            """
+            try:
+                # Dataset
+                datasets = [ds]
+                # 若是 DatasetDict
+                if hasattr(ds, "values") and callable(ds.values):
+                    datasets = list(ds.values())
+
+                vals = []
+                for split in datasets:
+                    if col_name not in split.column_names:
+                        continue
+                    # 直接取整列；如数据特别大，可以改为 for row in split: vals.append(row[col_name])
+                    column_values = split[col_name]
+                    for v in column_values:
+                        vv = _norm_scalar(v)
+                        if vv is not None:
+                            vals.append(vv)
+
+                uniq = sorted(set(vals))
+                cnt = Counter(vals)
+                return uniq, cnt
+            except Exception as e:
+                # 出错时保持稳健，不影响训练主流程
+                rank0_print(f"[TalkingFace] Failed to summarize '{col_name}': {e}")
+                return [], Counter()
+
+        # ===== 放在这里：紧跟在 self.age_data = load_from_disk(...) 之后 =====
+        cols_to_check = ["gender", "age", "race"]
+        self.value_vocab = {}   # 保存每个字段的“可选项列表”
+        self.value_counts = {}  # 保存每个字段的频次 Counter
+
+        rank0_print("[TalkingFace] Summarizing value spaces ...")
+        for col in cols_to_check:
+            uniq, cnt = _summarize_column(self.age_data, col)
+            self.value_vocab[col] = uniq
+            self.value_counts[col] = cnt
+
+            if len(uniq) == 0:
+                rank0_print(f"[TalkingFace] Column '{col}' not found or empty.")
+            else:
+                rank0_print(f"[TalkingFace] {col}: {len(uniq)} options => {uniq}")
+                # 如果想更简洁，只打印可选项，把下一行注释掉即可
+                topn = 20 if len(cnt) > 20 else len(cnt)
+                rank0_print(f"[TalkingFace] {col} freq (top {topn}): {cnt.most_common(topn)}")
+
+        # 在 summarize 后追加（你已有 self.value_vocab / self.value_counts）
+        # 统一定义属性顺序（以后加属性就扩这里）
+        self.attr_order = ["gender", "age", "race"]
+
+        # 基于统计结果固定每个属性的“可选项列表”（顺序固定；缺失就补 Unknown）
+        self.attr_vocab = {}
+        for k in self.attr_order:
+            vocab = list(self.value_vocab.get(k, []))  # 你的统计里已是稳定排序
+            if "Unknown" not in vocab:
+                vocab.append("Unknown")
+            self.attr_vocab[k] = vocab
+
+        # 固定：值 -> 索引（索引在整个运行期间不变）
+        self.attr_value2idx = {
+            k: {v: i for i, v in enumerate(self.attr_vocab[k])} for k in self.attr_order
+        }
+        self.num_attrs = len(self.attr_order)
+
+        rank0_print("[TalkingFace] Attr schema fixed:")
+        for k in self.attr_order:
+            rank0_print(f"  {k} -> {self.attr_vocab[k]}")
+        # ==========================================================
+
+
 
     def __len__(self):
-        return len(self.raw_data)
+        # return len(self.raw_data) + self.age_data.num_rows
+        return self.age_data.num_rows
 
     def __getitem__(self, i) -> Dict[str, torch.Tensor]:
 
-        ret = preprocess([self.raw_data[i]["conversations"]], self.tokenizer, self.max_len)
+        # if i >= len(self.raw_data):
+        #     data_tag = "TalkingFace"
+        #     ret = preprocess([self.age_data[i - len(self.raw_data)]], self.tokenizer, self.max_len, data_tag=data_tag)
+        # else:
+        #     data_tag = "librispeech"
+        #     ret = preprocess([self.raw_data[i]["conversations"]], self.tokenizer, self.max_len, data_tag=data_tag)
+            
+        # audio_path = ret["audio_paths"][0]
+        # if data_tag == "librispeech":
+        #     audio, _ = librosa.load(audio_path, sr=CONFIG.sampling_rate)
+        # elif data_tag == "TalkingFace":
+        #     audio = librosa.resample(audio_path, orig_sr=ret["sample_rates"][0], target_sr=CONFIG.sampling_rate)
+        # audio_feat = self.audio_processor(audio, sampling_rate=CONFIG.sampling_rate, return_tensors="pt").input_features
+        # audio_feat = audio_feat.squeeze(0).to(dtype=torch.bfloat16)
+
+        prompt_id = random.randint(0, len(self.asr_prompt_file) - 1)
+        prompt_pair_dict = self.asr_prompt_file[prompt_id]
+        data_tag = "TalkingFace_only"
+        ret = preprocess(
+            [self.age_data[i]],
+            self.tokenizer,
+            self.max_len,
+            data_tag=data_tag,
+            prompt_pair_dict=prompt_pair_dict,
+            attr_cfg=dict(
+                order=self.attr_order,
+                value2idx=self.attr_value2idx,
+            ),
+            )
         audio_path = ret["audio_paths"][0]
-        audio, _ = librosa.load(audio_path, sr=CONFIG.sampling_rate)
+        audio = librosa.resample(audio_path, orig_sr=ret["sample_rates"][0], target_sr=CONFIG.sampling_rate)
         audio_feat = self.audio_processor(audio, sampling_rate=CONFIG.sampling_rate, return_tensors="pt").input_features
-        audio_feat = audio_feat.squeeze(0).to(dtype=torch.float16)
+        audio_feat = audio_feat.squeeze(0).to(dtype=torch.bfloat16)
 
         if len(ret["asr_targets"])>0:
             ret = dict(
@@ -343,7 +608,13 @@ class LazySupervisedDataset(Dataset):
                 labels=ret["labels"][0],
                 attention_mask=ret["attention_mask"][0],
                 audios=audio_feat,
-                asr_targets=ret["asr_targets"][0]
+                asr_targets=ret["asr_targets"][0],
+                age_texts=ret["age_texts"][0],
+                age_text_masks=ret["age_text_masks"][0],
+                age_texts_bert=ret["age_texts_bert"][0],
+                age_text_masks_bert=ret["age_text_masks_bert"][0],
+                # ... 其它原有字段
+                attr_vec=ret["attr_vecs"][0],   # torch.long, 形如 tensor([g_idx, a_idx, r_idx])
             )
         else:
             ret = dict(
@@ -355,9 +626,16 @@ class LazySupervisedDataset(Dataset):
 
         return ret
 
+def _is_zero3_enabled():
+    try:
+        from transformers.integrations import deepspeed as hf_ds
+        return hf_ds.is_deepspeed_zero3_enabled()
+    except Exception:
+        return False
+
 
 def make_supervised_data_module(
-        tokenizer: transformers.PreTrainedTokenizer, data_args, max_len, audio_processor_path
+        tokenizer: transformers.PreTrainedTokenizer, data_args, max_len, audio_processor_path, asr_prompt_file
 ) -> Dict:
     """Make dataset and collator for supervised fine-tuning."""
     dataset_cls = (
@@ -368,11 +646,11 @@ def make_supervised_data_module(
     with open(data_args.data_path,"rb") as f:
         #train_json = json.load(open(data_args.data_path, "r"))
         train_json=orjson.loads(f.read())
-    train_dataset = dataset_cls(train_json, tokenizer=tokenizer, max_len=max_len, audio_processor_path=audio_processor_path)
+    train_dataset = dataset_cls(train_json, tokenizer=tokenizer, max_len=max_len, audio_processor_path=audio_processor_path, asr_prompt_file=asr_prompt_file)
 
     if data_args.eval_data_path:
         eval_json = json.load(open(data_args.eval_data_path, "r"))
-        eval_dataset = dataset_cls(eval_json, tokenizer=tokenizer, max_len=max_len)
+        eval_dataset = dataset_cls(eval_json, tokenizer=tokenizer, max_len=max_len, asr_prompt_file=asr_prompt_file)
     else:
         eval_dataset = None
 
@@ -381,7 +659,7 @@ def make_supervised_data_module(
 
 def get_quantization_config(model_args):
     if model_args.load_in_4bit:
-        compute_dtype = torch.float16
+        compute_dtype = torch.bfloat16
         # if model_args.torch_dtype not in {"auto", None}:
         #     compute_dtype = getattr(torch, model_args.torch_dtype)
 
@@ -449,7 +727,7 @@ def train():
     ddp = world_size != 1
     if lora_args.q_lora:
         device_map = {"": int(os.environ.get("LOCAL_RANK") or 0)} if ddp else "auto"
-        if len(training_args.fsdp) > 0 or deepspeed.is_deepspeed_zero3_enabled():
+        if len(training_args.fsdp) > 0 or _is_zero3_enabled():
             logging.warning(
                 "FSDP or ZeRO3 are incompatible with QLoRA."
             )
@@ -457,12 +735,12 @@ def train():
     if (
             training_args.use_lora
             and not lora_args.q_lora
-            and deepspeed.is_deepspeed_zero3_enabled()
+            and _is_zero3_enabled()
     ):
         raise RuntimeError("ZeRO3 is incompatible with LoRA when finetuning on base model.")
 
     model_load_kwargs = {
-        'low_cpu_mem_usage': not deepspeed.is_deepspeed_zero3_enabled(),
+        'low_cpu_mem_usage': not _is_zero3_enabled(),
     }
 
     # Set RoPE scaling factor
@@ -477,6 +755,13 @@ def train():
 
     print("quantization_config：", quantization_config)
 
+    ######
+    my_args = {}
+    my_args["text_queue_size"] = training_args.text_queue_size
+    my_args["audio_queue_size"] = training_args.audio_queue_size
+    config.update({"my_args": my_args})
+    ######
+
     model = ACLlamaForCausalLM.from_pretrained(
         model_args.text_model_name_or_path,
         config=config,
@@ -484,7 +769,7 @@ def train():
         device_map=CONFIG.device,
         quantization_config=quantization_config if lora_args.q_lora else None,
         low_cpu_mem_usage=True,
-        torch_dtype=torch.float16
+        torch_dtype=torch.bfloat16
     )
 
 
@@ -503,7 +788,7 @@ def train():
 
     # Load data
     data_module = make_supervised_data_module(
-        tokenizer=tokenizer, data_args=data_args, max_len=training_args.model_max_length, audio_processor_path=model_args.audio_model_name_or_path
+        tokenizer=tokenizer, data_args=data_args, max_len=training_args.model_max_length, audio_processor_path=model_args.audio_model_name_or_path, asr_prompt_file=training_args.asr_prompt_file
     )
     audio_config = model.get_model().audio_tower[0].config
     audio_config.audio_patch_token = tokenizer.get_vocab()["<audio_patch>"]
@@ -560,71 +845,27 @@ def train():
         # Print peft trainable params
         model.print_trainable_parameters()
 
-        # # #######-load stage1 model
-        # pretrained_model_path = "/data/s50042884/my_code/ACLlama_zhang/ACLlama_output/ACLlama_encoder_stage1/checkpoint-4110"
-        # # need_combined_weights = torch.load(pretrained_model_path + "/base_model.bin", map_location=f"cuda")
-        # # model.load_state_dict(need_combined_weights, strict=True)
-        
-        # shard_state = torch.load(pretrained_model_path + "/base_model.bin", map_location=f"cuda")
-        # need_combined_weights = {}
-        # for item in shard_state.keys():
-        #     if "base_model.model.model.layers." in item:
-        #         continue
-        #     elif "base_model.model.lm_head." in item:
-        #         continue
-        #     elif "base_model.model.model.embed_tokens." in item:
-        #         continue
-        #     elif "base_model.model.model.norm." in item:
-        #         continue
-        #     else:
-        #         need_combined_weights[item] = shard_state[item]
-        # model.load_state_dict(need_combined_weights, strict=False)
-        
-        """
-        load contrastive encoder model
-        """
-        pretrained_model_path = "/data/s50042884/my_code/ACLlama_output/ACLlama_encoder_finetune_contrastive_captiondata_large_batch_after_stage1/checkpoint-250"
-        shard_state = torch.load(pretrained_model_path + "/base_model.bin", map_location=f"cuda")
-        need_combined_weights = {}
-
-        for item in shard_state.keys():
-            if "base_model.model.model.layers." in item:
-                continue
+    ######
+    """
+    load stage2 model
+    """
+    pretrained_model_path = "/data/s50042884/my_code/audio_pretrain/ACLlama_zhang_73/ACLlama_output/ACLlama_encoder_stage2_base_chatllm_stage1/checkpoint-6000"
+    need_combined_weights = torch.load(pretrained_model_path + "/base_model.bin", map_location=f"cpu")
+    model.load_state_dict(need_combined_weights, strict=False)
+    
+    for name, parameter in model.named_parameters():
+        if "temperature" in name:
+            parameter.requires_grad = True
             
-            def replace_ckpt_key_name(need_combined_weights, key_item, replaced_item, ckpt_name, ori_replaced_name, save_replaced_name):
-                replaced_item_temp = replaced_item.replace(ckpt_name, ori_replaced_name)
-                need_combined_weights[replaced_item_temp] = shard_state[key_item]
-                replaced_item_temp = replaced_item.replace(ckpt_name, save_replaced_name)
-                need_combined_weights[replaced_item_temp] = shard_state[key_item]
-                return need_combined_weights
-            
-            fix_item = item
-            if "model." in fix_item:
-                fix_item = fix_item.replace("model.", "base_model.model.model.")
-                
-            if "mm_projector1.bias" in item:
-                need_combined_weights = replace_ckpt_key_name(need_combined_weights, item, fix_item, "mm_projector1.bias", "mm_projector1.original_module.bias", "mm_projector1.modules_to_save.default.bias")
-            if "mm_projector1.weight" in fix_item:
-                need_combined_weights = replace_ckpt_key_name(need_combined_weights, item, fix_item, "mm_projector1.weight", "mm_projector1.original_module.weight", "mm_projector1.modules_to_save.default.weight")
-            if "model.model.lbm" in fix_item:
-                need_combined_weights = replace_ckpt_key_name(need_combined_weights, item, fix_item, "model.model.lbm", "model.model.lbm.original_module", "model.model.lbm.modules_to_save.default")
-            if "out_norm" in fix_item:
-                need_combined_weights = replace_ckpt_key_name(need_combined_weights, item, fix_item, "out_norm", "out_norm.original_module", "out_norm.modules_to_save.default")
-            if "asr_transformer_encoder" in fix_item:
-                need_combined_weights = replace_ckpt_key_name(need_combined_weights, item, fix_item, "asr_transformer_encoder", "asr_transformer_encoder.original_module", "asr_transformer_encoder.modules_to_save.default")
-                
-            if "model.audio_feature_head.weight" == item:
-                fix_item = "base_model.model.model.audio_feature_head.weight"
-                need_combined_weights[fix_item] = shard_state[item]
-            if "lm_head.weight" == item:
-                fix_item = "base_model.model.lm_head.weight"
-                need_combined_weights[fix_item] = shard_state[item]
-            if "model.norm.weight" == item:
-                fix_item = "base_model.model.model.norm.weight"
-                need_combined_weights[fix_item] = shard_state[item]
-
-        model.load_state_dict(need_combined_weights, strict=False)
-        #######
+    #     if "mm_projector1" in name:
+    #         parameter.requires_grad = False
+    #     elif "asr_transformer_encoder" in name:
+    #         parameter.requires_grad = False
+    #     elif "out_norm" in name:
+    #         parameter.requires_grad = False
+    #     elif "audio_feature_head" in name:
+    #         parameter.requires_grad = False
+    ######
 
     if training_args.gradient_checkpointing:
         model.enable_input_require_grads()
@@ -659,14 +900,66 @@ def train():
     #training_args.restore_callback_states_from_checkpoint=True
     # show updated parameters
     print(count_parameters(model))
+
+    # # Start trainner
+    # trainer = Trainer(
+    #     #model=model, tokenizer=tokenizer, args=training_args, callbacks=call_back_list, **data_module
+    #     model=model, tokenizer=tokenizer, args=training_args, callbacks=call_back_list, **data_module
+    # )
+
+    #######
+    class DSGradNormLogger(TrainerCallback):
+        def on_step_end(self, args, state, control, **kw):
+            tr = kw.get("trainer", None) or getattr(self, "trainer", None)
+            if tr is None:
+                return
+            eng = getattr(tr, "deepspeed", None)
+            if eng is None:
+                return
+            # 只在累积边界（真正会step）时统计
+            if hasattr(eng, "is_gradient_accumulation_boundary") and not eng.is_gradient_accumulation_boundary():
+                return
+
+            # 计算当前rank持有分片上的 L2 范数，并做 all-reduce
+            tot = torch.zeros(1, device=args.device, dtype=torch.float32)
+            for p in eng.module.parameters():
+                if p.grad is None:
+                    continue
+                g = p.grad
+                if g.dtype != torch.float32:
+                    g = g.float()
+                tot += g.pow(2).sum()
+            if dist.is_initialized():
+                dist.all_reduce(tot, op=dist.ReduceOp.SUM)
+            gn = float(tot.sqrt().item())
+            tr.log({"grad_norm_ds": gn})
+    call_back_list.append(DSGradNormLogger())
     
+    class CustomTrainer(Trainer):
+        def compute_loss(self, model, inputs, return_outputs=False):
+            outputs = model(**inputs)
+            loss = outputs["loss"]
+
+            extra_logs = {}
+            for key in ["loss_asr", "ce_loss", "contrastive_loss", "uni_reg", "contrastive_temperature"]:
+                val = outputs.get(key)
+                if val is not None:
+                    if torch.is_tensor(val):
+                        extra_logs[key] = val.detach().cpu().float().item()
+                    else:
+                        extra_logs[key] = val
+
+            # ✅ 只有在当前 step 是 logging_steps 的倍数时才 log
+            if self.state.global_step % 10 == 0:
+                self.log(extra_logs)
+            
+            return (loss, outputs) if return_outputs else loss
+        
     # Start trainner
-    trainer = Trainer(
-        #model=model, tokenizer=tokenizer, args=training_args, callbacks=call_back_list, **data_module
+    trainer = CustomTrainer(
         model=model, tokenizer=tokenizer, args=training_args, callbacks=call_back_list, **data_module
     )
-
-    # #######
+    
     # old_checkpoint_dir = "/data/s50042884/my_code/ACLlama_zhang/ACLlama_output/ACLlama_encoder_stage1/checkpoint-4110"
     # trainer.deepspeed.load_checkpoint(
     #     old_checkpoint_dir, 
@@ -675,10 +968,10 @@ def train():
     #     load_lr_scheduler_states=True
     # )
     # trainer._load_from_checkpoint(old_checkpoint_dir)
-    # #######
+    #######
 
     with torch.autocast("cuda"):
-        # trainer.train(resume_from_checkpoint="/data/s50042884/my_code/ACLlama_output/ACLlama_encoder_finetune_contrastive_captiondata_large_batch_after_stage1/checkpoint-400")
+        # trainer.train(resume_from_checkpoint="/data/s50042884/my_code/audio_pretrain/ACLlama_output/test_500/checkpoint-300")
         trainer.train()
     trainer.save_state()
 
@@ -686,5 +979,6 @@ def train():
 
 
 if __name__ == "__main__":
-    multiprocessing.set_start_method('spawn')
+    import multiprocessing
+    multiprocessing.set_start_method('spawn', force=True)
     train()

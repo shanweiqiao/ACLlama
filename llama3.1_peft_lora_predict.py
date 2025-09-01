@@ -276,12 +276,15 @@ def main(args):
 
     ########
     # inference_dataset = "librispeech"
-    inference_dataset = "AirBench-Music_Midi_Pitch_Analysis"
+    inference_dataset = "AirBench-Speaker_Gender_Recognition"
     air_bench_task_name = inference_dataset.split("-")[-1]
     
     data_path_root = '/data/s50042884/huggingface_model/AIR-Bench-Dataset/Foundation'  #Foundation dataset Path
-    pretrained_model_path = "/data/s50042884/my_code/ACLlama_zhang/ACLlama_output/ACLlama_encoder_stage2_base_chatllm_stage1/checkpoint-6000"
+    # pretrained_model_path = "/data/s50042884/my_code/ACLlama_zhang/ACLlama_output/ACLlama_encoder_stage2_base_chatllm_stage1/checkpoint-6000"
     # pretrained_model_path = "/data/s50042884/my_code/ACLlama_zhang/ACLlama_output/ACLlama_encoder_stage2_base_contrastive_asr_loss_from_stage1_chatllm/checkpoint-2000"
+    # pretrained_model_path = "/data/s50042884/my_code/ACLlama_zhang/ACLlama_clean_A100/ACLlama_output/age_gender_sft/checkpoint-261"
+    pretrained_model_path = "/data/s50042884/my_code/ACLlama_zhang/ACLlama_clean_A100/ACLlama_output/age_gender_sft_base_stage2/checkpoint-261"
+
 
     my_decode_args = {"pretrained_model_path": pretrained_model_path, "inference_dataset": inference_dataset, "data_path_root": data_path_root}
     

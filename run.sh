@@ -13,23 +13,17 @@ export NCCL_IB_DISABLE=1
 # export NCCL_DEBUG=INFO
 # export TORCH_DISTRIBUTED_DEBUG=DETAIL
 
-# output_tag="../ACLlama_output/ACLlama_lora_finetune"
-# output_tag="../ACLlama_output/ACLlama_lora_finetune_add_contrastive_loss"
-# output_tag="../ACLlama_output/ACLlama_lora_finetune_add_contrastive_loss_v1"
-# output_tag="../ACLlama_output/ACLlama_lora_finetune_add_clip_contrastive_loss"
-# output_tag="../ACLlama_output/ACLlama_lora_finetune_add_clip_contrastive_loss_audio_caption_300epoch"
-# output_tag="../ACLlama_output/ACLlama_lora_finetune_add_clip_contrastive_loss_audio_caption_300epoch_large_batch"
-# output_tag="../ACLlama_output/ACLlama_encoder_stage2"
-# output_tag="../ACLlama_output/ACLlama_encoder_stage2_from_contrastive_asr_loss_base_stage2"
-# output_tag="../ACLlama_output/ACLlama_encoder_stage1_from_contrastive_asr_loss_base_stage2"
-# output_tag="../ACLlama_output/ACLlama_encoder_stage1_50epoch"
-# output_tag="../ACLlama_output/ACLlama_encoder_stage2_resume"
-# output_tag="../ACLlama_output/ACLlama_encoder_stage1_wo_asr_head_copy"
-# output_tag="../ACLlama_output/ACLlama_encoder_stage1_chatllm"
-# output_tag="../ACLlama_output/ACLlama_encoder_stage2_base_chatllm_stage1"
-# output_tag="../ACLlama_output/ACLlama_encoder_stage2_base_contrastive_asr_loss_from_stage1"
-output_tag="../ACLlama_output/ACLlama_encoder_stage2_base_contrastive_asr_loss_from_stage1_chatllm"
+# output_tag="../ACLlama_output/ACLlama_encoder_contrastive_base_stage2_chatllm_agedata_all_qformer"
+# output_tag="../ACLlama_output/test"
+output_tag="../ACLlama_output/test_500"
+# output_tag="../ACLlama_output/test_500_oldcode"
+# output_tag="../ACLlama_output/test_temp"
+# output_tag="../ACLlama_output/ACLlama_encoder_contrastive_base_stage2_chatllm_agedata_all_qformer_woasr"
 
+text_queue_size=256
+audio_queue_size=4096
+
+asr_prompt_file="/data/s50042884/my_code/audio_pretrain/data/question_answer_pairs_deduplicated.json"
 if [[ ! -e ${output_tag} ]]; then
     mkdir -p ${output_tag}
 fi
@@ -47,24 +41,27 @@ cmd="torchrun
     --master_port 6881
     finetune_acllama.py
     --audio_model_name_or_path "/data/s50042884/huggingface_model/whisper-large-v3"
-    --text_model_name_or_path "../ACLlama_output/ACLlama_model_ori_zhang_chatllm"
-    --data_path "/data/s50042884/my_code/data/libri_train_update.json"
+    --text_model_name_or_path "../ACLlama_output/ACLlama_model_ori_zhang_chatllm_contrastive_qformer"
+    --data_path "/data/s50042884/my_code/audio_pretrain/data/libri_train_update.json"
     --output_dir ${output_tag}
-    --num_train_epochs 40
-    --fp16 True
-    --per_device_train_batch_size 16
+    --asr_prompt_file ${asr_prompt_file}
+    --num_train_epochs 300
+    --bf16 True
+    --text_queue_size ${text_queue_size}
+    --audio_queue_size ${audio_queue_size}
+    --per_device_train_batch_size 4
     --per_device_eval_batch_size 1
-    --gradient_accumulation_steps 8
+    --gradient_accumulation_steps 64
     --evaluation_strategy "no"
     --save_strategy "steps"
-    --save_steps 400
+    --save_steps 100
     --save_total_limit 100
-    --learning_rate 3e-5
+    --learning_rate 1e-4
     --weight_decay 0.1
     --adam_beta2 0.95
     --warmup_ratio 0.01
     --lr_scheduler_type "cosine"
-    --logging_steps 1
+    --logging_steps 5
     --report_to "none"
     --model_max_length 512
     --gradient_checkpointing True
